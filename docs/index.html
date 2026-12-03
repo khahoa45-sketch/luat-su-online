@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Luật sư">
+<link rel="manifest" href="manifest.json">
+<title>Luật sư online</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, system-ui, sans-serif; max-width: 820px; margin: 0 auto; line-height: 1.6; color: #222;
+         padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
+  h1 { font-size: 1.5rem; margin: .5rem 0; }
+  h2 { font-size: 1.15rem; }
+  /* font-size 16px: Safari iOS không tự phóng to khi chạm vào ô nhập */
+  textarea, input[type=password], input[type=text] { width: 100%; font-size: 16px; font-family: inherit; padding: .7rem; border: 1px solid #bbb; border-radius: 10px; }
+  textarea { min-height: 110px; }
+  button, .file-btn { display: block; width: 100%; min-height: 48px; margin-top: .6rem; font-size: 17px; font-family: inherit;
+         background: #1d4e89; color: #fff; border: 0; border-radius: 10px; cursor: pointer; text-align: center; line-height: 48px; }
+  .file-btn, button.light { background: #fff; color: #1d4e89; border: 1.5px solid #1d4e89; }
+  .file-btn input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  button:disabled { opacity: .6; }
+  #answer { white-space: pre-wrap; background: #f3f6fa; padding: 1rem; border-radius: 10px; }
+  details { border: 1px solid #ddd; border-radius: 10px; padding: .6rem .9rem; margin: .6rem 0; }
+  summary { cursor: pointer; font-weight: 600; min-height: 32px; }
+  details pre { white-space: pre-wrap; font: inherit; overflow-wrap: anywhere; }
+  .note { color: #777; font-size: .9rem; }
+  .err { color: #b00020; }
+  .ok { color: #1b7a3a; }
+  #laws { list-style: none; padding: 0; }
+  #laws li { display: flex; align-items: center; gap: .5rem; border-bottom: 1px solid #eee; padding: .3rem 0; }
+  #laws li span { flex: 1; overflow-wrap: anywhere; }
+  #laws li button { width: auto; min-height: 40px; line-height: 40px; margin: 0; padding: 0 .9rem; font-size: 15px; background: #fff; color: #b00020; border: 1px solid #b00020; }
+</style>
+</head>
+<body>
+<h1>Luật sư online</h1>
+<p class="note">Thông tin chỉ để tham khảo, trích từ các văn bản đã nhập. Không thay thế tư vấn của luật sư.</p>
+
+<form id="f">
+  <label for="q">Câu hỏi pháp lý của bạn</label>
+  <textarea id="q" required maxlength="2000" placeholder="Ví dụ: Thời hiệu khởi kiện chia di sản thừa kế là bao lâu?"></textarea>
+  <button id="b">Hỏi</button>
+</form>
+<div id="out" aria-live="polite"></div>
+
+<details id="lib">
+  <summary>Văn bản luật đã nhập (<span id="n">0</span>)</summary>
+  <label class="file-btn">+ Nhập file luật (.docx, .pdf, .txt)
+    <input type="file" id="file" multiple accept=".docx,.pdf,.txt,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+  </label>
+  <div id="up" aria-live="polite"></div>
+  <ul id="laws"></ul>
+</details>
+
+<details id="set">
+  <summary>Cài đặt AI (Gemini)</summary>
+  <p class="note">Lấy key miễn phí tại aistudio.google.com/apikey. Key chỉ lưu trên điện thoại này. Không có key thì app vẫn tìm và hiện điều luật, chỉ không viết câu trả lời.</p>
+  <label for="key">Gemini API key</label>
+  <input type="password" id="key" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <label for="model">Model</label>
+  <input type="text" id="model" autocapitalize="off" spellcheck="false" placeholder="gemini-2.5-flash">
+  <button type="button" id="save" class="light">Lưu</button>
+  <p id="saved" class="ok" aria-live="polite"></p>
+</details>
+
+<script src="vendor/mammoth.browser.min.js"></script>
+<script type="module">
+import { splitArticles, buildIndex, search, askGemini } from './core.js';
+import * as pdfjs from './vendor/pdf.min.mjs';
+pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
+
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; };
+
+// ---- Lưu trữ trên điện thoại (IndexedDB) ----
+const dbp = new Promise((ok, fail) => {
+  const r = indexedDB.open('luat', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('laws', { keyPath: 'law' });
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => fail(r.error);
+});
+const tx = async (mode, fn) => {
+  const t = (await dbp).transaction('laws', mode);
+  const req = fn(t.objectStore('laws'));
+  return new Promise((ok, fail) => { t.oncomplete = () => ok(req.result); t.onerror = () => fail(t.error); });
+};
+navigator.storage?.persist?.(); // xin trình duyệt không tự xoá dữ liệu
+
+let laws = [], idx = buildIndex([]);
+async function refresh() {
+  laws = (await tx('readonly', s => s.getAll())).sort((a, b) => a.law.localeCompare(b.law, 'vi'));
+  idx = buildIndex(laws.flatMap(l => l.articles));
+  $('n').textContent = laws.length;
+  $('laws').replaceChildren(...laws.map(l => {
+    const li = el('li'), del = el('button', 'Xoá');
+    del.type = 'button';
+    del.onclick = async () => { if (confirm(`Xoá "${l.law}" khỏi điện thoại?`)) { await tx('readwrite', s => s.delete(l.law)); refresh(); } };
+    li.append(el('span', `${l.law} (${l.articles.length} điều)`), del);
+    return li;
+  }));
+  if (!laws.length) $('lib').open = true;
+}
+refresh();
+
+// ---- Đọc file ----
+async function readText(f) {
+  const ext = f.name.split('.').pop().toLowerCase();
+  if (ext === 'txt') return f.text();
+  if (ext === 'docx') return (await mammoth.extractRawText({ arrayBuffer: await f.arrayBuffer() })).value;
+  if (ext === 'pdf') {
+    const pdf = await pdfjs.getDocument({ data: await f.arrayBuffer() }).promise;
+    let out = '';
+    for (let p = 1; p <= pdf.numPages; p++) {
+      for (const it of (await (await pdf.getPage(p)).getTextContent()).items) out += it.str + (it.hasEOL ? '\n' : '');
+      out += '\n';
+    }
+    return out;
+  }
+  throw new Error('Chỉ nhận file .txt, .docx, .pdf');
+}
+
+$('file').onchange = async e => {
+  const up = $('up');
+  up.replaceChildren();
+  for (const f of e.target.files) {
+    const line = el('p', `Đang nhập ${f.name}...`);
+    up.append(line);
+    try {
+      const law = f.name.replace(/\.[^.]+$/, '');
+      const articles = splitArticles(await readText(f), law);
+      if (!articles.length) throw new Error('Không đọc được chữ trong file (PDF scan dạng ảnh không đọc được)');
+      await tx('readwrite', s => s.put({ law, articles })); // trùng tên thì thay bản cũ
+      line.textContent = `Đã nhập "${law}": ${articles.length} điều`;
+      line.className = 'ok';
+    } catch (err) {
+      line.textContent = `${f.name}: ${err.message}`;
+      line.className = 'err';
+    }
+  }
+  e.target.value = '';
+  refresh();
+};
+
+// ---- Cài đặt ----
+$('key').value = localStorage.getItem('geminiKey') || '';
+$('model').value = localStorage.getItem('geminiModel') || '';
+if (!$('key').value) $('set').open = true;
+$('save').onclick = () => {
+  localStorage.setItem('geminiKey', $('key').value.trim());
+  localStorage.setItem('geminiModel', $('model').value.trim());
+  $('saved').textContent = 'Đã lưu.';
+};
+
+// ---- Hỏi đáp ----
+$('f').onsubmit = async e => {
+  e.preventDefault();
+  $('q').blur(); // ẩn bàn phím iPhone để thấy kết quả
+  const out = $('out');
+  const question = $('q').value.trim();
+  if (!laws.length) return out.replaceChildren(el('p', 'Chưa có văn bản luật nào. Hãy nhập file luật ở mục bên dưới.', 'err'));
+  const hits = search(idx, question, 5);
+  out.replaceChildren();
+  const key = localStorage.getItem('geminiKey');
+  if (key && hits.length) {
+    out.append(el('h2', 'Trả lời'));
+    const a = el('div', 'Đang hỏi AI...'); a.id = 'answer'; out.append(a);
+    $('b').disabled = true;
+    askGemini(question, hits, key, localStorage.getItem('geminiModel') || undefined)
+      .then(t => { a.textContent = t || 'AI không trả lời.'; })
+      .catch(err => { a.textContent = navigator.onLine ? 'Không gọi được AI: ' + err.message : 'Không có mạng nên không gọi được AI.'; a.className = 'err'; })
+      .finally(() => { $('b').disabled = false; });
+  }
+  out.append(el('h2', hits.length ? 'Điều luật liên quan' : 'Không tìm thấy điều luật nào khớp với câu hỏi.'));
+  hits.forEach((s, i) => {
+    const det = el('details'); if (i === 0) det.open = true;
+    det.append(el('summary', `[${i + 1}] ${s.law} — ${s.title}`), el('pre', s.text));
+    out.append(det);
+  });
+};
+</script>
+</body>
+</html>

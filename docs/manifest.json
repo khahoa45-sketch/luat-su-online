@@ -1,0 +1,9 @@
+{
+  "name": "Luật sư online",
+  "short_name": "Luật sư",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1d4e89",
+  "lang": "vi"
+}
