@@ -55,7 +55,7 @@ export function search(idx, query, k = 5) {
     .slice(0, k);
 }
 
-export async function askGemini(question, hits, key, model = 'gemini-3.5-flash-lite') {
+export async function askGemini(question, hits, key, model = 'gemini-3.8-flash') {
   if (!key || !hits.length) return null;
   const excerpts = hits.map((h, i) => `[${i + 1}] ${h.law} — ${h.title}\n${h.text.slice(0, 4000)}`).join('\n\n');
   const prompt = `Bạn là trợ lý pháp lý Việt Nam. CHỈ dựa vào các trích đoạn văn bản luật dưới đây để trả lời câu hỏi.
