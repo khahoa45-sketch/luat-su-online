@@ -48,9 +48,10 @@
 
 <details id="lib">
   <summary>Văn bản luật đã nhập (<span id="n">0</span>)</summary>
-  <label class="file-btn">+ Nhập file luật (.docx, .pdf, .txt)
-    <input type="file" id="file" multiple accept=".docx,.pdf,.txt,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+  <label class="file-btn">+ Nhập file luật (.docx, .pdf, .txt, ảnh)
+    <input type="file" id="file" multiple accept=".docx,.pdf,.txt,.heic,.heif,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document,image/*">
   </label>
+  <p class="note">PDF scan và ảnh chụp được AI đọc thành chữ (cần key Gemini, có thể đọc sai, nên đối chiếu bản gốc). Chọn nhiều ảnh cùng lúc sẽ gộp thành một văn bản, theo thứ tự đã chọn.</p>
   <div id="up" aria-live="polite"></div>
   <ul id="laws"></ul>
 </details>
@@ -68,7 +69,7 @@
 
 <script src="vendor/mammoth.browser.min.js"></script>
 <script type="module">
-import { splitArticles, buildIndex, search, askGemini } from './core.js';
+import { splitArticles, buildIndex, search, askGemini, ocrImages } from './core.js';
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 
@@ -98,7 +99,7 @@ async function refresh() {
     const li = el('li'), del = el('button', 'Xoá');
     del.type = 'button';
     del.onclick = async () => { if (confirm(`Xoá "${l.law}" khỏi điện thoại?`)) { await tx('readwrite', s => s.delete(l.law)); refresh(); } };
-    li.append(el('span', `${l.law} (${l.articles.length} điều)`), del);
+    li.append(el('span', `${l.law} (${l.articles.length} điều${l.ocr ? ', AI đọc từ ảnh' : ''})`), del);
     return li;
   }));
   if (!laws.length) $('lib').open = true;
@@ -106,41 +107,91 @@ async function refresh() {
 refresh();
 
 // ---- Đọc file ----
-async function readText(f) {
-  const ext = f.name.split('.').pop().toLowerCase();
-  if (ext === 'txt') return f.text();
-  if (ext === 'docx') return (await mammoth.extractRawText({ arrayBuffer: await f.arrayBuffer() })).value;
-  if (ext === 'pdf') {
-    const pdf = await pdfjs.getDocument({ data: await f.arrayBuffer() }).promise;
-    let out = '';
-    for (let p = 1; p <= pdf.numPages; p++) {
-      for (const it of (await (await pdf.getPage(p)).getTextContent()).items) out += it.str + (it.hasEOL ? '\n' : '');
-      out += '\n';
-    }
-    return out;
+const ext = f => f.name.split('.').pop().toLowerCase();
+const isImage = f => f.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'heic', 'heif', 'webp'].includes(ext(f));
+const ai = images => ocrImages(images, localStorage.getItem('geminiKey'), localStorage.getItem('geminiModel') || undefined);
+const b64 = blob => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result.split(',')[1]);
+  r.onerror = () => fail(r.error);
+  r.readAsDataURL(blob);
+});
+const BATCH = 5; // số trang ảnh gửi AI mỗi lần
+
+// Ảnh chụp: gửi AI theo từng nhóm, giữ đúng thứ tự.
+async function readImages(files, progress) {
+  const out = [];
+  for (let i = 0; i < files.length; i += BATCH) {
+    progress(`AI đang đọc ảnh ${i + 1}–${Math.min(i + BATCH, files.length)}/${files.length}...`);
+    const imgs = [];
+    for (const f of files.slice(i, i + BATCH)) imgs.push({ mimeType: f.type || `image/${ext(f) === 'jpg' ? 'jpeg' : ext(f)}`, data: await b64(f) });
+    out.push(await ai(imgs));
   }
-  throw new Error('Chỉ nhận file .txt, .docx, .pdf');
+  return { text: out.join('\n'), ocr: true };
+}
+
+async function readText(f, progress) {
+  if (ext(f) === 'txt') return { text: await f.text() };
+  if (ext(f) === 'docx') return { text: (await mammoth.extractRawText({ arrayBuffer: await f.arrayBuffer() })).value };
+  if (ext(f) !== 'pdf') throw new Error('Chỉ nhận file .txt, .docx, .pdf hoặc ảnh. File .doc cũ hãy lưu lại thành .docx.');
+
+  // PDF: trang có chữ thì lấy chữ; trang scan (gần như không có chữ) thì chụp thành ảnh gửi AI đọc.
+  const pdf = await pdfjs.getDocument({ data: await f.arrayBuffer() }).promise;
+  let out = '', batch = [], usedOcr = false;
+  const flush = async p => {
+    if (!batch.length) return;
+    progress(`AI đang đọc trang scan... (${p}/${pdf.numPages})`);
+    out += await ai(batch) + '\n';
+    batch = [];
+    usedOcr = true;
+  };
+  for (let p = 1; p <= pdf.numPages; p++) {
+    progress(`Đang đọc trang ${p}/${pdf.numPages}...`);
+    const page = await pdf.getPage(p);
+    let t = '';
+    for (const it of (await page.getTextContent()).items) t += it.str + (it.hasEOL ? '\n' : '');
+    if (t.replace(/\s/g, '').length >= 30) { await flush(p - 1); out += t + '\n'; continue; }
+    // Giới hạn kích thước ảnh: iPhone không vẽ được canvas quá lớn.
+    const scale = Math.min(2, 2000 / page.getViewport({ scale: 1 }).width);
+    const vp = page.getViewport({ scale });
+    const c = document.createElement('canvas');
+    c.width = vp.width; c.height = vp.height;
+    await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+    batch.push({ mimeType: 'image/jpeg', data: c.toDataURL('image/jpeg', 0.8).split(',')[1] });
+    c.width = c.height = 0; // giải phóng bộ nhớ
+    if (batch.length === BATCH) await flush(p);
+  }
+  await flush(pdf.numPages);
+  return { text: out, ocr: usedOcr };
+}
+
+async function importDoc(name, law, read) {
+  const line = el('p', `Đang nhập ${name}...`);
+  $('up').append(line);
+  try {
+    const { text, ocr } = await read(msg => { line.textContent = `${name}: ${msg}`; });
+    const articles = splitArticles(text, law);
+    if (!articles.length) throw new Error('Không đọc được chữ nào trong file');
+    await tx('readwrite', s => s.put({ law, articles, ocr })); // trùng tên thì thay bản cũ
+    line.textContent = `Đã nhập "${law}": ${articles.length} điều${ocr ? ' (AI đọc từ ảnh, nên đối chiếu bản gốc)' : ''}`;
+    line.className = 'ok';
+  } catch (err) {
+    line.textContent = `${name}: ${err.message}`;
+    line.className = 'err';
+  }
 }
 
 $('file').onchange = async e => {
-  const up = $('up');
-  up.replaceChildren();
-  for (const f of e.target.files) {
-    const line = el('p', `Đang nhập ${f.name}...`);
-    up.append(line);
-    try {
-      const law = f.name.replace(/\.[^.]+$/, '');
-      const articles = splitArticles(await readText(f), law);
-      if (!articles.length) throw new Error('Không đọc được chữ trong file (PDF scan dạng ảnh không đọc được)');
-      await tx('readwrite', s => s.put({ law, articles })); // trùng tên thì thay bản cũ
-      line.textContent = `Đã nhập "${law}": ${articles.length} điều`;
-      line.className = 'ok';
-    } catch (err) {
-      line.textContent = `${f.name}: ${err.message}`;
-      line.className = 'err';
-    }
-  }
+  const files = [...e.target.files];
   e.target.value = '';
+  $('up').replaceChildren();
+  const images = files.filter(isImage);
+  for (const f of files.filter(f => !isImage(f))) await importDoc(f.name, f.name.replace(/\.[^.]+$/, ''), p => readText(f, p));
+  if (images.length) {
+    const def = images.length === 1 ? images[0].name.replace(/\.[^.]+$/, '') : '';
+    const name = prompt(`Đặt tên văn bản cho ${images.length} ảnh đã chọn:`, def)?.trim();
+    if (name) await importDoc(name, name, p => readImages(images, p));
+  }
   refresh();
 };
 

@@ -1,6 +1,34 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splitArticles, buildIndex, search } from './docs/core.js';
+import { splitArticles, buildIndex, search, ocrImages } from './docs/core.js';
+
+// Giả lập Gemini: trả lời lần lượt theo danh sách, ghi lại số ảnh mỗi lần gửi.
+function fakeGemini(replies) {
+  const calls = [];
+  globalThis.fetch = async (url, opt) => {
+    calls.push(JSON.parse(opt.body).contents[0].parts.filter(p => p.inlineData).length);
+    const [text, finishReason] = replies.shift();
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason }] }));
+  };
+  return calls;
+}
+const img = { mimeType: 'image/jpeg', data: 'AAAA' };
+
+test('đọc ảnh: gửi cả nhóm ảnh một lần', async () => {
+  const calls = fakeGemini([['Điều 1. A\nĐiều 2. B', 'STOP']]);
+  assert.equal(await ocrImages([img, img], 'key'), 'Điều 1. A\nĐiều 2. B');
+  assert.deepEqual(calls, [2]);
+});
+
+test('đọc ảnh: bị cụt vì quá dài thì đọc lại từng ảnh', async () => {
+  const calls = fakeGemini([['Điều 1. cụt', 'MAX_TOKENS'], ['Điều 1. A', 'STOP'], ['Điều 2. B', 'STOP']]);
+  assert.equal(await ocrImages([img, img], 'key'), 'Điều 1. A\nĐiều 2. B');
+  assert.deepEqual(calls, [2, 1, 1]);
+});
+
+test('đọc ảnh: chưa có key thì báo lỗi rõ ràng', async () => {
+  await assert.rejects(ocrImages([img], ''), /Cần nhập key Gemini/);
+});
 
 // Văn bản giả lập chỉ để kiểm tra, không phải nội dung luật thật.
 const sample = `LUẬT MẪU

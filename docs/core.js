@@ -67,12 +67,37 @@ TRÍCH ĐOẠN:
 ${excerpts}
 
 CÂU HỎI: ${question}`;
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-  });
-  if (!res.ok) throw new Error(`Gemini lỗi ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const data = await res.json();
-  return data.candidates?.[0]?.content?.parts?.map(p => p.text).join('') || null;
+  return (await callGemini([{ text: prompt }], key, model)).text || null;
+}
+
+// retries: số lần thử lại khi Gemini báo quá giới hạn lượt (429) hoặc quá tải (503).
+async function callGemini(parts, key, model, retries = 0, wait = ms => new Promise(r => setTimeout(r, ms))) {
+  for (let i = 0; ; i++) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ parts }] }),
+    });
+    if ((res.status === 429 || res.status === 503) && i < retries) { await wait(15000 * (i + 1)); continue; }
+    if (!res.ok) throw new Error(`Gemini lỗi ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const c = (await res.json()).candidates?.[0];
+    return { text: c?.content?.parts?.map(p => p.text || '').join('') || '', truncated: c?.finishReason === 'MAX_TOKENS' };
+  }
+}
+
+const OCR_PROMPT = `Đây là ảnh các trang văn bản pháp luật tiếng Việt. Hãy chép lại NGUYÊN VĂN toàn bộ chữ theo đúng thứ tự trang.
+- Giữ đúng dấu tiếng Việt, số hiệu, ngày tháng, con số.
+- Mỗi "Chương", "Điều", "khoản" bắt đầu ở một dòng mới như bản gốc.
+- Không thêm, không bớt, không tóm tắt, không giải thích, không dùng định dạng markdown. Chỉ trả về văn bản.`;
+
+// images: [{ mimeType, data (base64) }]. Nếu Gemini chép bị cụt vì quá dài thì chép lại từng ảnh một.
+export async function ocrImages(images, key, model = 'gemini-3.8-flash') {
+  if (!key) throw new Error('Cần nhập key Gemini (mục Cài đặt AI) để đọc file dạng ảnh');
+  const r = await callGemini([{ text: OCR_PROMPT }, ...images.map(i => ({ inlineData: i }))], key, model, 3);
+  if (r.truncated && images.length > 1) {
+    const out = [];
+    for (const img of images) out.push(await ocrImages([img], key, model));
+    return out.join('\n');
+  }
+  return r.text;
 }
