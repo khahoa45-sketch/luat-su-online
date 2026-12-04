@@ -29,6 +29,7 @@
   .note { color: #777; font-size: .9rem; }
   .err { color: #b00020; }
   .ok { color: #1b7a3a; }
+  #keyStatus { white-space: nowrap; }
   #laws { list-style: none; padding: 0; }
   #laws li { display: flex; align-items: center; gap: .5rem; border-bottom: 1px solid #eee; padding: .3rem 0; }
   #laws li span { flex: 1; overflow-wrap: anywhere; }
@@ -57,7 +58,7 @@
 </details>
 
 <details id="set">
-  <summary>Cài đặt AI (Gemini)</summary>
+  <summary>Cài đặt AI (Gemini): <span id="keyStatus"></span></summary>
   <p class="note">Lấy key miễn phí tại aistudio.google.com/apikey. Key chỉ lưu trên điện thoại này. Không có key thì app vẫn tìm và hiện điều luật, chỉ không viết câu trả lời.</p>
   <label for="key">Gemini API key</label>
   <input type="password" id="key" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -197,14 +198,24 @@ $('file').onchange = async e => {
 };
 
 // ---- Cài đặt ----
+function showKeyStatus() {
+  const k = localStorage.getItem('geminiKey');
+  $('keyStatus').textContent = k ? `✓ Đã nhập key (…${k.slice(-4)})` : '⚠ Chưa nhập key';
+  $('keyStatus').className = k ? 'ok' : 'err';
+}
 $('key').value = localStorage.getItem('geminiKey') || '';
 $('model').value = localStorage.getItem('geminiModel') || '';
 if (!$('key').value) $('set').open = true;
+showKeyStatus();
 $('save').onclick = () => {
-  localStorage.setItem('geminiKey', $('key').value.trim());
+  const k = $('key').value.trim();
+  if (k) localStorage.setItem('geminiKey', k); else localStorage.removeItem('geminiKey');
   localStorage.setItem('geminiModel', $('model').value.trim());
-  $('saved').textContent = 'Đã lưu.';
+  showKeyStatus();
+  $('saved').textContent = k ? 'Đã lưu key.' : 'Đã xoá key: app chỉ tìm điều luật, không có AI trả lời.';
+  $('saved').className = 'ok';
 };
+$('key').oninput = () => { $('saved').textContent = 'Chưa lưu: bấm "Lưu" để dùng key này.'; $('saved').className = 'err'; };
 
 // ---- Hỏi đáp ----
 $('f').onsubmit = async e => {
