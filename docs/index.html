@@ -72,7 +72,7 @@
   <input type="password" id="key" autocomplete="off" autocapitalize="off" spellcheck="false">
   <label for="model">Model</label>
   <input type="text" id="model" autocapitalize="off" spellcheck="false" placeholder="gemini-3.8-flash">
-  <p class="note">Để trống là dùng gemini-3.8-flash. Khi model đang dùng hết lượt miễn phí, app tự chuyển lần lượt sang: gemini-4-hydrogen → gemini-3.6-flash → gemini-3.5-flash-lite.</p>
+  <p class="note">Để trống là dùng gemini-3.8-flash. Khi model đang dùng hết lượt miễn phí, app tự chuyển lần lượt sang: gemini-3.6-flash → gemini-4-hydrogen → gemini-3.5-flash-lite.</p>
   <button type="button" id="save" class="light">Lưu</button>
   <p id="saved" class="ok" aria-live="polite"></p>
 </details>
@@ -258,6 +258,15 @@ function showThread() {
 }
 $('newQ').onclick = () => { history = []; showThread(); $('out').replaceChildren(); $('q').value = ''; $('q').focus(); };
 
+// Hiện số giây đã chờ ("... (12 giây)") để biết app vẫn đang chạy. Trả về hàm dừng đếm.
+function ticking(node, label) {
+  const t0 = Date.now();
+  const show = () => { node.textContent = `${label} (${Math.floor((Date.now() - t0) / 1000)} giây)`; };
+  show();
+  const id = setInterval(show, 1000);
+  return () => clearInterval(id);
+}
+
 // Một Điều luật trong kết quả, kèm nút AI giải thích dễ hiểu.
 function articleBox(s, i) {
   const det = el('details'); if (i === 0) det.open = true;
@@ -269,7 +278,8 @@ function articleBox(s, i) {
     const btn = el('button', 'AI giải thích dễ hiểu', 'light');
     btn.type = 'button';
     btn.onclick = async () => {
-      btn.disabled = true; btn.textContent = 'AI đang giải thích...';
+      btn.disabled = true;
+      const stop = ticking(btn, 'AI đang giải thích...');
       const box = el('div', '', 'explain');
       try {
         const r = await explainArticle(s, getKey(), getModel());
@@ -278,7 +288,7 @@ function articleBox(s, i) {
       } catch (err) {
         btn.disabled = false; btn.textContent = 'AI giải thích dễ hiểu';
         btn.after(el('p', 'Không gọi được AI: ' + err.message, 'err'));
-      }
+      } finally { stop(); }
     };
     det.append(btn);
   }
@@ -296,15 +306,17 @@ $('f').onsubmit = async e => {
   $('b').disabled = true;
   try {
     // 1. AI đổi câu hỏi đời thường sang thuật ngữ luật (có tính câu hỏi trước), rồi tìm bằng tất cả.
-    out.replaceChildren(el('p', key ? 'AI đang phân tích câu hỏi...' : 'Đang tìm...'));
-    const terms = await expandQuery(question, key, wanted, history);
+    const status = el('p');
+    out.replaceChildren(status);
+    const stopStatus = ticking(status, key ? 'AI đang phân tích câu hỏi...' : 'Đang tìm...');
+    const terms = await expandQuery(question, key, wanted, history).finally(stopStatus);
     const hits = search(idx, [question, terms, history.at(-1)?.q].filter(Boolean).join('\n'), 5);
     out.replaceChildren(el('p', `Hỏi: ${question}`, 'note'));
 
     let a;
     if (key && hits.length) {
       out.append(el('h2', 'Trả lời'));
-      a = el('div', 'Đang hỏi AI...'); a.id = 'answer'; out.append(a);
+      a = el('div'); a.id = 'answer'; out.append(a);
     }
     out.append(el('h2', hits.length ? 'Điều luật liên quan' : 'Không tìm thấy điều luật nào khớp với câu hỏi.'));
     if (terms) out.append(el('p', `Đã tìm thêm theo thuật ngữ: ${terms}`, 'note'));
@@ -312,8 +324,9 @@ $('f').onsubmit = async e => {
 
     let answer = '';
     if (a) {
+      const stopAnswer = ticking(a, 'AI đang soạn câu trả lời, thường mất 10–30 giây...');
       try {
-        const r = await askGemini(question, hits, key, wanted, history);
+        const r = await askGemini(question, hits, key, wanted, history).finally(stopAnswer);
         answer = r.text || '';
         a.textContent = answer || 'AI không trả lời.';
         const notes = [el('p', r.model === wanted ? `Trả lời bởi ${r.model}` : `Trả lời bởi ${r.model} (${wanted} đang hết lượt nên app tự chuyển)`, 'note')];

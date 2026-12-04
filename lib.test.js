@@ -16,9 +16,21 @@ function fakeModels(status) {
 const hit = [{ law: 'L', title: 'Điều 1', text: 'x' }];
 
 test('model hết lượt thì tự chuyển sang model miễn phí kế tiếp', async () => {
-  const tried = fakeModels({ 'gemini-3.8-flash': 429, 'gemini-4-hydrogen': 404 });
-  assert.deepEqual(await askGemini('hỏi', hit, 'key'), { text: 'trả lời', model: 'gemini-3.6-flash' });
-  assert.deepEqual(tried, ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash']);
+  const tried = fakeModels({ 'gemini-3.8-flash': 429, 'gemini-3.6-flash': 404 });
+  assert.deepEqual(await askGemini('hỏi', hit, 'key'), { text: 'trả lời', model: 'gemini-4-hydrogen' });
+  assert.deepEqual(tried, ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-4-hydrogen']);
+});
+
+test('phân tích câu hỏi dùng model nhanh (lite) trước', async () => {
+  const tried = fakeModels({});
+  await expandQuery('hỏi', 'key');
+  assert.deepEqual(tried, ['gemini-3.5-flash-lite']);
+});
+
+test('AI không phản hồi thì báo quá lâu, không treo mãi', async () => {
+  globalThis.fetch = async () => { const e = new Error('timeout'); e.name = 'TimeoutError'; throw e; };
+  await assert.rejects(askGemini('hỏi', hit, 'key'), /AI phản hồi quá lâu/);
+  assert.equal(await expandQuery('hỏi', 'key'), ''); // phân tích câu hỏi quá lâu thì bỏ qua, vẫn tìm được
 });
 
 test('model tự chọn được thử trước, không thử lặp lại', async () => {

@@ -57,8 +57,11 @@ export function search(idx, query, k = 5) {
 
 // Model miễn phí, xếp theo thứ tự ưu tiên. Model đang dùng hết lượt thì app tự chuyển sang model kế tiếp.
 // shortcut: danh sách viết tay theo bảng giá Google ngày 2026-12-04, cần sửa khi Google đổi model miễn phí.
-export const FREE_MODELS = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+export const FREE_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
 const chain = model => [...new Set([model || FREE_MODELS[0], ...FREE_MODELS])];
+// Việc nhẹ (phân tích câu hỏi, nhận diện văn bản) dùng model "lite": mặc định chỉ suy nghĩ tối thiểu nên trả lời nhanh.
+// Model chính (3.8 flash) suy nghĩ mức trung bình, 4-hydrogen mức cao, nên chậm hơn nhiều.
+const FAST_MODEL = 'gemini-3.5-flash-lite';
 
 // history: [{ q, a }] các lượt hỏi đáp trước trong cùng chủ đề, để hiểu câu hỏi tiếp ("nếu quá hạn thì sao?").
 const historyText = history => history.length
@@ -90,7 +93,7 @@ export async function expandQuery(question, key, model, history = []) {
   const prompt = `Câu hỏi pháp lý dưới đây có thể dùng từ ngữ đời thường, và có thể là câu hỏi tiếp theo của các câu hỏi trước. Hãy liệt kê các thuật ngữ pháp lý tiếng Việt có khả năng xuất hiện trong văn bản luật liên quan (tên chế định, từ đồng nghĩa trong luật). Chỉ trả về MỘT dòng, tối đa 15 cụm từ, cách nhau bởi dấu phẩy, không giải thích.
 
 ${historyText(history)}CÂU HỎI: ${question}`;
-  try { return (await callGemini([{ text: prompt }], key, model)).text.split('\n')[0].trim(); } catch { return ''; }
+  try { return (await callGemini([{ text: prompt }], key, FAST_MODEL, { timeoutMs: 15000 })).text.split('\n')[0].trim(); } catch { return ''; }
 }
 
 // Đọc phần đầu văn bản để lấy số hiệu, tên, ngày ban hành, ngày hiệu lực.
@@ -104,7 +107,7 @@ Chỉ lấy thông tin có ghi trong văn bản; không có thì để chuỗi r
 VĂN BẢN:
 ${text.slice(0, 3000)}`;
   try {
-    const raw = (await callGemini([{ text: prompt }], key, model)).text.match(/\{[\s\S]*\}/);
+    const raw = (await callGemini([{ text: prompt }], key, FAST_MODEL, { timeoutMs: 30000 })).text.match(/\{[\s\S]*\}/);
     const obj = JSON.parse(raw[0]);
     return Object.fromEntries(INFO_FIELDS.map(k => [k, typeof obj[k] === 'string' ? obj[k].trim().slice(0, 300) : '']));
   } catch { return null; }
@@ -137,16 +140,24 @@ export function checkQuotes(answer, texts) {
 
 // Model hết lượt (429), quá tải (503) hoặc đã bị Google gỡ (404) thì thử model miễn phí kế tiếp.
 // retries: số vòng thử lại cả danh sách (có chờ) khi mọi model đều hết lượt — dùng cho việc đọc ảnh dài.
-async function callGemini(parts, key, model, retries = 0, wait = ms => new Promise(r => setTimeout(r, ms))) {
+// timeoutMs: chờ tối đa bao lâu mỗi lần gọi, để app không bị treo khi mạng hoặc Google không phản hồi.
+async function callGemini(parts, key, model, { retries = 0, timeoutMs = 90000, wait = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
   let last = '';
   for (let round = 0; round <= retries; round++) {
     if (round) await wait(15000 * round);
     for (const m of chain(model)) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify({ contents: [{ parts }] }),
-      });
+      let res;
+      try {
+        res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify({ contents: [{ parts }] }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (e) {
+        if (e.name === 'TimeoutError') throw new Error(`AI phản hồi quá lâu (hơn ${timeoutMs / 1000} giây). Kiểm tra mạng rồi thử lại.`);
+        throw new Error('Không kết nối được tới Gemini. Kiểm tra mạng rồi thử lại.');
+      }
       if ([404, 429, 503].includes(res.status)) { last = `${m} lỗi ${res.status}`; continue; }
       if (!res.ok) throw new Error(`Gemini lỗi ${res.status}: ${(await res.text()).slice(0, 300)}`);
       const c = (await res.json()).candidates?.[0];
@@ -164,7 +175,7 @@ const OCR_PROMPT = `Đây là ảnh các trang văn bản pháp luật tiếng V
 // images: [{ mimeType, data (base64) }]. Nếu Gemini chép bị cụt vì quá dài thì chép lại từng ảnh một.
 export async function ocrImages(images, key, model) {
   if (!key) throw new Error('Cần nhập key Gemini (mục Cài đặt AI) để đọc file dạng ảnh');
-  const r = await callGemini([{ text: OCR_PROMPT }, ...images.map(i => ({ inlineData: i }))], key, model, 3);
+  const r = await callGemini([{ text: OCR_PROMPT }, ...images.map(i => ({ inlineData: i }))], key, model, { retries: 3, timeoutMs: 180000 });
   if (r.truncated && images.length > 1) {
     const out = [];
     for (const img of images) out.push(await ocrImages([img], key, model));
