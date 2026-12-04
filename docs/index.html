@@ -22,7 +22,11 @@
   .file-btn, button.light { background: #fff; color: #1d4e89; border: 1.5px solid #1d4e89; }
   .file-btn input { position: absolute; width: 1px; height: 1px; opacity: 0; }
   button:disabled { opacity: .6; }
-  #answer { white-space: pre-wrap; background: #f3f6fa; padding: 1rem; border-radius: 10px; }
+  #answer, .explain { white-space: pre-wrap; background: #f3f6fa; padding: 1rem; border-radius: 10px; }
+  #thread { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
+  #thread[hidden] { display: none; }
+  #thread span { flex: 1; overflow-wrap: anywhere; }
+  #thread button { width: auto; margin: 0; padding: 0 1rem; white-space: nowrap; }
   details { border: 1px solid #ddd; border-radius: 10px; padding: .6rem .9rem; margin: .6rem 0; }
   summary { cursor: pointer; font-weight: 600; min-height: 32px; }
   details pre { white-space: pre-wrap; font: inherit; overflow-wrap: anywhere; }
@@ -44,6 +48,10 @@
   <label for="q">Câu hỏi pháp lý của bạn</label>
   <textarea id="q" required maxlength="2000" placeholder="Ví dụ: Thời hiệu khởi kiện chia di sản thừa kế là bao lâu?"></textarea>
   <button id="b">Hỏi</button>
+  <div id="thread" hidden>
+    <span id="threadText" class="note"></span>
+    <button type="button" id="newQ" class="light">Câu hỏi mới</button>
+  </div>
 </form>
 <div id="out" aria-live="polite"></div>
 
@@ -71,12 +79,16 @@
 
 <script src="vendor/mammoth.browser.min.js"></script>
 <script type="module">
-import { splitArticles, buildIndex, search, askGemini, ocrImages, expandQuery, checkQuotes, FREE_MODELS } from './core.js';
+import { splitArticles, buildIndex, search, askGemini, ocrImages, expandQuery, checkQuotes, identifyLaw, explainArticle, FREE_MODELS } from './core.js';
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 
 const $ = id => document.getElementById(id);
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; };
+const getKey = () => localStorage.getItem('geminiKey');
+const getModel = () => localStorage.getItem('geminiModel') || FREE_MODELS[0];
+// Dòng thông tin văn bản: "Số 91/2015/QH13 · Ban hành 24/11/2015 · Hiệu lực 01/01/2017"
+const infoLine = i => i && [i.so_hieu && `Số ${i.so_hieu}`, i.ngay_ban_hanh && `Ban hành ${i.ngay_ban_hanh}`, i.ngay_hieu_luc && `Hiệu lực ${i.ngay_hieu_luc}`].filter(Boolean).join(' · ');
 
 // ---- Lưu trữ trên điện thoại (IndexedDB) ----
 const dbp = new Promise((ok, fail) => {
@@ -101,17 +113,29 @@ async function refresh() {
     const li = el('li'), del = el('button', 'Xoá');
     del.type = 'button';
     del.onclick = async () => { if (confirm(`Xoá "${l.law}" khỏi điện thoại?`)) { await tx('readwrite', s => s.delete(l.law)); refresh(); } };
-    li.append(el('span', `${l.law} (${l.articles.length} điều${l.ocr ? ', AI đọc từ ảnh' : ''})`), del);
+    const name = el('span', `${l.law} (${l.articles.length} điều${l.ocr ? ', AI đọc từ ảnh' : ''})`);
+    if (infoLine(l.info)) name.append(el('br'), el('small', infoLine(l.info), 'note'));
+    li.append(name, del);
     return li;
   }));
   if (!laws.length) $('lib').open = true;
 }
-refresh();
+
+// Văn bản nhập lúc chưa có key: khi đã có key thì nhận diện bù (mỗi văn bản một lần).
+async function identifyMissing() {
+  if (!getKey()) return;
+  for (const l of laws.filter(l => l.head && l.info === undefined)) {
+    const info = await identifyLaw(l.head, getKey(), getModel());
+    await tx('readwrite', s => s.put({ ...l, info }));
+  }
+  refresh();
+}
+refresh().then(identifyMissing);
 
 // ---- Đọc file ----
 const ext = f => f.name.split('.').pop().toLowerCase();
 const isImage = f => f.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'heic', 'heif', 'webp'].includes(ext(f));
-const ai = images => ocrImages(images, localStorage.getItem('geminiKey'), localStorage.getItem('geminiModel') || undefined);
+const ai = images => ocrImages(images, getKey(), getModel());
 const b64 = blob => new Promise((ok, fail) => {
   const r = new FileReader();
   r.onload = () => ok(r.result.split(',')[1]);
@@ -174,7 +198,13 @@ async function importDoc(name, law, read) {
     const { text, ocr } = await read(msg => { line.textContent = `${name}: ${msg}`; });
     const articles = splitArticles(text, law);
     if (!articles.length) throw new Error('Không đọc được chữ nào trong file');
-    await tx('readwrite', s => s.put({ law, articles, ocr })); // trùng tên thì thay bản cũ
+    const head = text.slice(0, 3000); // phần đầu có số hiệu, ngày hiệu lực — giữ lại để nhận diện
+    let info;
+    if (getKey()) {
+      line.textContent = `${name}: AI đang nhận diện số hiệu, ngày hiệu lực...`;
+      info = await identifyLaw(head, getKey(), getModel());
+    }
+    await tx('readwrite', s => s.put({ law, articles, ocr, head, info })); // trùng tên thì thay bản cũ
     line.textContent = `Đã nhập "${law}": ${articles.length} điều${ocr ? ' (AI đọc từ ảnh, nên đối chiếu bản gốc)' : ''}`;
     line.className = 'ok';
   } catch (err) {
@@ -214,25 +244,62 @@ $('save').onclick = () => {
   showKeyStatus();
   $('saved').textContent = k ? 'Đã lưu key.' : 'Đã xoá key: app chỉ tìm điều luật, không có AI trả lời.';
   $('saved').className = 'ok';
+  identifyMissing();
 };
 $('key').oninput = () => { $('saved').textContent = 'Chưa lưu: bấm "Lưu" để dùng key này.'; $('saved').className = 'err'; };
 
 // ---- Hỏi đáp ----
+// Các lượt hỏi đáp trước trong cùng chủ đề (giữ tối đa 3), để hỏi tiếp được ("nếu quá hạn thì sao?").
+let history = [];
+function showThread() {
+  $('thread').hidden = !history.length;
+  $('threadText').textContent = history.length ? `Đang hỏi tiếp từ: “${history.at(-1).q}”` : '';
+  $('q').placeholder = history.length ? 'Hỏi tiếp, ví dụ: Nếu quá hạn thì sao?' : 'Ví dụ: Thời hiệu khởi kiện chia di sản thừa kế là bao lâu?';
+}
+$('newQ').onclick = () => { history = []; showThread(); $('out').replaceChildren(); $('q').value = ''; $('q').focus(); };
+
+// Một Điều luật trong kết quả, kèm nút AI giải thích dễ hiểu.
+function articleBox(s, i) {
+  const det = el('details'); if (i === 0) det.open = true;
+  det.append(el('summary', `[${i + 1}] ${s.law} — ${s.title}`));
+  const info = infoLine(laws.find(l => l.law === s.law)?.info);
+  if (info) det.append(el('p', info, 'note'));
+  det.append(el('pre', s.text));
+  if (getKey()) {
+    const btn = el('button', 'AI giải thích dễ hiểu', 'light');
+    btn.type = 'button';
+    btn.onclick = async () => {
+      btn.disabled = true; btn.textContent = 'AI đang giải thích...';
+      const box = el('div', '', 'explain');
+      try {
+        const r = await explainArticle(s, getKey(), getModel());
+        box.textContent = r.text || 'AI không trả lời.';
+        btn.replaceWith(el('p', 'Giải thích bằng lời thường (do AI viết, không thay thế nguyên văn Điều luật):', 'note'), box);
+      } catch (err) {
+        btn.disabled = false; btn.textContent = 'AI giải thích dễ hiểu';
+        btn.after(el('p', 'Không gọi được AI: ' + err.message, 'err'));
+      }
+    };
+    det.append(btn);
+  }
+  return det;
+}
+
 $('f').onsubmit = async e => {
   e.preventDefault();
   $('q').blur(); // ẩn bàn phím iPhone để thấy kết quả
   const out = $('out');
   const question = $('q').value.trim();
   if (!laws.length) return out.replaceChildren(el('p', 'Chưa có văn bản luật nào. Hãy nhập file luật ở mục bên dưới.', 'err'));
-  const key = localStorage.getItem('geminiKey');
-  const wanted = localStorage.getItem('geminiModel') || FREE_MODELS[0];
+  const key = getKey();
+  const wanted = getModel();
   $('b').disabled = true;
   try {
-    // 1. AI đổi câu hỏi đời thường sang thuật ngữ luật, rồi tìm bằng cả hai.
+    // 1. AI đổi câu hỏi đời thường sang thuật ngữ luật (có tính câu hỏi trước), rồi tìm bằng tất cả.
     out.replaceChildren(el('p', key ? 'AI đang phân tích câu hỏi...' : 'Đang tìm...'));
-    const terms = await expandQuery(question, key, wanted);
-    const hits = search(idx, question + '\n' + terms, 5);
-    out.replaceChildren();
+    const terms = await expandQuery(question, key, wanted, history);
+    const hits = search(idx, [question, terms, history.at(-1)?.q].filter(Boolean).join('\n'), 5);
+    out.replaceChildren(el('p', `Hỏi: ${question}`, 'note'));
 
     let a;
     if (key && hits.length) {
@@ -241,34 +308,37 @@ $('f').onsubmit = async e => {
     }
     out.append(el('h2', hits.length ? 'Điều luật liên quan' : 'Không tìm thấy điều luật nào khớp với câu hỏi.'));
     if (terms) out.append(el('p', `Đã tìm thêm theo thuật ngữ: ${terms}`, 'note'));
-    hits.forEach((s, i) => {
-      const det = el('details'); if (i === 0) det.open = true;
-      det.append(el('summary', `[${i + 1}] ${s.law} — ${s.title}`), el('pre', s.text));
-      out.append(det);
-    });
-    if (!a) return;
+    hits.forEach((s, i) => out.append(articleBox(s, i)));
 
-    try {
-      const r = await askGemini(question, hits, key, wanted);
-      a.textContent = r.text || 'AI không trả lời.';
-      const notes = [el('p', r.model === wanted ? `Trả lời bởi ${r.model}` : `Trả lời bởi ${r.model} (${wanted} đang hết lượt nên app tự chuyển)`, 'note')];
+    let answer = '';
+    if (a) {
+      try {
+        const r = await askGemini(question, hits, key, wanted, history);
+        answer = r.text || '';
+        a.textContent = answer || 'AI không trả lời.';
+        const notes = [el('p', r.model === wanted ? `Trả lời bởi ${r.model}` : `Trả lời bởi ${r.model} (${wanted} đang hết lượt nên app tự chuyển)`, 'note')];
 
-      // 2. Đối chiếu câu AI trích trong ngoặc kép với văn bản luật gốc.
-      const checks = checkQuotes(r.text || '', hits.map(h => h.text));
-      const bad = checks.filter(c => !c.found);
-      if (!checks.length) notes.push(el('p', '⚠ AI không trích nguyên văn câu luật nào. Hãy đọc các Điều luật bên dưới để kiểm tra.', 'err'));
-      else if (!bad.length) notes.push(el('p', `✓ Đã đối chiếu: ${checks.length}/${checks.length} câu trích khớp nguyên văn với văn bản luật.`, 'ok'));
-      else {
-        notes.push(el('p', `⚠ Có ${bad.length}/${checks.length} câu trích KHÔNG tìm thấy nguyên văn trong văn bản luật, có thể AI chép sai hoặc tự viết ra:`, 'err'));
-        const ul = el('ul');
-        bad.forEach(c => ul.append(el('li', `“${c.quote}”`, 'err')));
-        notes.push(ul);
+        // 2. Đối chiếu câu AI trích trong ngoặc kép với văn bản luật gốc.
+        const checks = checkQuotes(answer, hits.map(h => h.text));
+        const bad = checks.filter(c => !c.found);
+        if (!checks.length) notes.push(el('p', '⚠ AI không trích nguyên văn câu luật nào. Hãy đọc các Điều luật bên dưới để kiểm tra.', 'err'));
+        else if (!bad.length) notes.push(el('p', `✓ Đã đối chiếu: ${checks.length}/${checks.length} câu trích khớp nguyên văn với văn bản luật.`, 'ok'));
+        else {
+          notes.push(el('p', `⚠ Có ${bad.length}/${checks.length} câu trích KHÔNG tìm thấy nguyên văn trong văn bản luật, có thể AI chép sai hoặc tự viết ra:`, 'err'));
+          const ul = el('ul');
+          bad.forEach(c => ul.append(el('li', `“${c.quote}”`, 'err')));
+          notes.push(ul);
+        }
+        a.after(...notes);
+      } catch (err) {
+        a.textContent = navigator.onLine ? 'Không gọi được AI: ' + err.message : 'Không có mạng nên không gọi được AI.';
+        a.className = 'err';
+        return; // lượt lỗi thì không đưa vào lịch sử, để hỏi lại được
       }
-      a.after(...notes);
-    } catch (err) {
-      a.textContent = navigator.onLine ? 'Không gọi được AI: ' + err.message : 'Không có mạng nên không gọi được AI.';
-      a.className = 'err';
     }
+    history = [...history, { q: question, a: answer }].slice(-3);
+    $('q').value = '';
+    showThread();
   } finally {
     $('b').disabled = false;
   }

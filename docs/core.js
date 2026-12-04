@@ -60,8 +60,13 @@ export function search(idx, query, k = 5) {
 export const FREE_MODELS = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
 const chain = model => [...new Set([model || FREE_MODELS[0], ...FREE_MODELS])];
 
+// history: [{ q, a }] các lượt hỏi đáp trước trong cùng chủ đề, để hiểu câu hỏi tiếp ("nếu quá hạn thì sao?").
+const historyText = history => history.length
+  ? 'CÁC CÂU HỎI TRƯỚC TRONG CÙNG CHỦ ĐỀ:\n' + history.map(h => `Hỏi: ${h.q}\nĐáp: ${(h.a || '').slice(0, 1500)}`).join('\n\n') + '\n\n'
+  : '';
+
 // Trả về { text, model } — model là model đã thực sự trả lời.
-export async function askGemini(question, hits, key, model) {
+export async function askGemini(question, hits, key, model, history = []) {
   if (!key || !hits.length) return null;
   const excerpts = hits.map((h, i) => `[${i + 1}] ${h.law} — ${h.title}\n${h.text.slice(0, 4000)}`).join('\n\n');
   const prompt = `Bạn là trợ lý pháp lý Việt Nam. CHỈ dựa vào các trích đoạn văn bản luật dưới đây để trả lời câu hỏi.
@@ -70,7 +75,7 @@ export async function askGemini(question, hits, key, model) {
 - Chỉ dùng ngoặc kép cho câu trích nguyên văn từ trích đoạn, không dùng cho việc khác.
 - Nếu trích đoạn không đủ để trả lời, nói rõ là không tìm thấy quy định phù hợp trong dữ liệu đã nạp. Không được bịa điều luật.
 
-TRÍCH ĐOẠN:
+${historyText(history)}TRÍCH ĐOẠN:
 ${excerpts}
 
 CÂU HỎI: ${question}`;
@@ -80,12 +85,41 @@ CÂU HỎI: ${question}`;
 
 // Đổi câu hỏi đời thường thành thuật ngữ luật để tìm trúng Điều hơn ("bỏ vợ" → "ly hôn").
 // Lỗi thì trả về '' để app vẫn tìm bằng câu hỏi gốc.
-export async function expandQuery(question, key, model) {
+export async function expandQuery(question, key, model, history = []) {
   if (!key) return '';
-  const prompt = `Câu hỏi pháp lý dưới đây có thể dùng từ ngữ đời thường. Hãy liệt kê các thuật ngữ pháp lý tiếng Việt có khả năng xuất hiện trong văn bản luật liên quan (tên chế định, từ đồng nghĩa trong luật). Chỉ trả về MỘT dòng, tối đa 15 cụm từ, cách nhau bởi dấu phẩy, không giải thích.
+  const prompt = `Câu hỏi pháp lý dưới đây có thể dùng từ ngữ đời thường, và có thể là câu hỏi tiếp theo của các câu hỏi trước. Hãy liệt kê các thuật ngữ pháp lý tiếng Việt có khả năng xuất hiện trong văn bản luật liên quan (tên chế định, từ đồng nghĩa trong luật). Chỉ trả về MỘT dòng, tối đa 15 cụm từ, cách nhau bởi dấu phẩy, không giải thích.
 
-CÂU HỎI: ${question}`;
+${historyText(history)}CÂU HỎI: ${question}`;
   try { return (await callGemini([{ text: prompt }], key, model)).text.split('\n')[0].trim(); } catch { return ''; }
+}
+
+// Đọc phần đầu văn bản để lấy số hiệu, tên, ngày ban hành, ngày hiệu lực.
+// Trả về object (trường nào không có thì là '') hoặc null nếu AI không trả lời được.
+const INFO_FIELDS = ['so_hieu', 'ten', 'co_quan', 'ngay_ban_hanh', 'ngay_hieu_luc'];
+export async function identifyLaw(text, key, model) {
+  const prompt = `Đây là phần đầu một văn bản pháp luật Việt Nam. Trả về DUY NHẤT một đối tượng JSON với các khoá:
+"so_hieu" (số hiệu văn bản, ví dụ 91/2015/QH13), "ten" (tên đầy đủ của văn bản), "co_quan" (cơ quan ban hành), "ngay_ban_hanh" (dd/mm/yyyy), "ngay_hieu_luc" (dd/mm/yyyy).
+Chỉ lấy thông tin có ghi trong văn bản; không có thì để chuỗi rỗng "". Không đoán.
+
+VĂN BẢN:
+${text.slice(0, 3000)}`;
+  try {
+    const raw = (await callGemini([{ text: prompt }], key, model)).text.match(/\{[\s\S]*\}/);
+    const obj = JSON.parse(raw[0]);
+    return Object.fromEntries(INFO_FIELDS.map(k => [k, typeof obj[k] === 'string' ? obj[k].trim().slice(0, 300) : '']));
+  } catch { return null; }
+}
+
+// Giải thích một Điều luật bằng lời dễ hiểu cho người không học luật.
+export async function explainArticle(article, key, model) {
+  const prompt = `Giải thích Điều luật dưới đây bằng tiếng Việt đơn giản cho người không học luật:
+- Nói ngắn gọn Điều này quy định gì, ai phải làm gì hoặc được làm gì.
+- Cho 1 ví dụ tình huống đời thường.
+- Không thêm quy định nào ngoài nội dung Điều này. Không dùng định dạng markdown.
+
+${article.law} — ${article.text.slice(0, 4000)}`;
+  const r = await callGemini([{ text: prompt }], key, model);
+  return { text: r.text, model: r.model };
 }
 
 // Kiểm tra câu AI trích trong ngoặc kép có thật sự nằm trong văn bản luật không.

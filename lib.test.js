@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splitArticles, buildIndex, search, ocrImages, askGemini, expandQuery, checkQuotes } from './docs/core.js';
+import { splitArticles, buildIndex, search, ocrImages, askGemini, expandQuery, checkQuotes, identifyLaw, explainArticle } from './docs/core.js';
 
 // Giả lập Gemini theo model: status[model] = mã lỗi HTTP; model không có trong status thì trả lời OK.
 function fakeModels(status) {
@@ -121,4 +121,46 @@ test('kiểm tra trích dẫn: phát hiện câu AI chép sai', () => {
     { quote: 'Thời hiệu yêu cầu chia di sản là 10 năm', found: false },
   ]);
   assert.deepEqual(checkQuotes('Không có trích dẫn, chỉ "ngắn".', law), []);
+});
+
+// Giả lập Gemini trả lời cố định, ghi lại nội dung đã gửi.
+function fakeReply(text) {
+  const sent = [];
+  globalThis.fetch = async (url, opt) => {
+    sent.push(JSON.parse(opt.body).contents[0].parts[0].text);
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }));
+  };
+  return sent;
+}
+
+test('hỏi tiếp: gửi kèm câu hỏi trước cho AI', async () => {
+  const sent = fakeReply('ok');
+  const history = [{ q: 'Thời hiệu chia thừa kế bao lâu?', a: '30 năm [1]' }];
+  await expandQuery('Nếu quá hạn thì sao?', 'key', undefined, history);
+  await askGemini('Nếu quá hạn thì sao?', hit, 'key', undefined, history);
+  for (const p of sent) {
+    assert.match(p, /Hỏi: Thời hiệu chia thừa kế bao lâu\?/);
+    assert.match(p, /Nếu quá hạn thì sao\?/);
+  }
+  const sent2 = fakeReply('ok');
+  await askGemini('hỏi', hit, 'key');
+  assert.doesNotMatch(sent2[0], /CÂU HỎI TRƯỚC/);
+});
+
+test('nhận diện văn bản: đọc JSON AI trả về, bỏ trường lạ', async () => {
+  fakeReply('```json\n{"so_hieu": "91/2015/QH13", "ten": "Bộ luật Dân sự", "co_quan": "Quốc hội", "ngay_ban_hanh": "24/11/2015", "ngay_hieu_luc": "01/01/2017", "la": 1}\n```');
+  assert.deepEqual(await identifyLaw('QUỐC HỘI\nLuật số: 91/2015/QH13', 'key'), {
+    so_hieu: '91/2015/QH13', ten: 'Bộ luật Dân sự', co_quan: 'Quốc hội', ngay_ban_hanh: '24/11/2015', ngay_hieu_luc: '01/01/2017',
+  });
+  fakeReply('{"so_hieu": 123}');
+  assert.equal((await identifyLaw('x', 'key')).so_hieu, '');
+  fakeReply('không phải JSON');
+  assert.equal(await identifyLaw('x', 'key'), null);
+});
+
+test('giải thích Điều luật: gửi đúng Điều cho AI', async () => {
+  const sent = fakeReply('Điều này nói là...');
+  const r = await explainArticle({ law: 'Luật mẫu', text: 'Điều 2. Thừa kế\nThời hiệu 30 năm.' }, 'key');
+  assert.equal(r.text, 'Điều này nói là...');
+  assert.match(sent[0], /Điều 2\. Thừa kế/);
 });
