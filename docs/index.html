@@ -70,7 +70,7 @@
 
 <script src="vendor/mammoth.browser.min.js"></script>
 <script type="module">
-import { splitArticles, buildIndex, search, askGemini, ocrImages, FREE_MODELS } from './core.js';
+import { splitArticles, buildIndex, search, askGemini, ocrImages, expandQuery, checkQuotes, FREE_MODELS } from './core.js';
 import * as pdfjs from './vendor/pdf.min.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdf.worker.min.mjs';
 
@@ -213,28 +213,54 @@ $('f').onsubmit = async e => {
   const out = $('out');
   const question = $('q').value.trim();
   if (!laws.length) return out.replaceChildren(el('p', 'Chưa có văn bản luật nào. Hãy nhập file luật ở mục bên dưới.', 'err'));
-  const hits = search(idx, question, 5);
-  out.replaceChildren();
   const key = localStorage.getItem('geminiKey');
-  if (key && hits.length) {
-    out.append(el('h2', 'Trả lời'));
-    const a = el('div', 'Đang hỏi AI...'); a.id = 'answer'; out.append(a);
-    $('b').disabled = true;
-    const wanted = localStorage.getItem('geminiModel') || FREE_MODELS[0];
-    askGemini(question, hits, key, wanted)
-      .then(r => {
-        a.textContent = r.text || 'AI không trả lời.';
-        a.after(el('p', r.model === wanted ? `Trả lời bởi ${r.model}` : `Trả lời bởi ${r.model} (${wanted} đang hết lượt nên app tự chuyển)`, 'note'));
-      })
-      .catch(err => { a.textContent = navigator.onLine ? 'Không gọi được AI: ' + err.message : 'Không có mạng nên không gọi được AI.'; a.className = 'err'; })
-      .finally(() => { $('b').disabled = false; });
+  const wanted = localStorage.getItem('geminiModel') || FREE_MODELS[0];
+  $('b').disabled = true;
+  try {
+    // 1. AI đổi câu hỏi đời thường sang thuật ngữ luật, rồi tìm bằng cả hai.
+    out.replaceChildren(el('p', key ? 'AI đang phân tích câu hỏi...' : 'Đang tìm...'));
+    const terms = await expandQuery(question, key, wanted);
+    const hits = search(idx, question + '\n' + terms, 5);
+    out.replaceChildren();
+
+    let a;
+    if (key && hits.length) {
+      out.append(el('h2', 'Trả lời'));
+      a = el('div', 'Đang hỏi AI...'); a.id = 'answer'; out.append(a);
+    }
+    out.append(el('h2', hits.length ? 'Điều luật liên quan' : 'Không tìm thấy điều luật nào khớp với câu hỏi.'));
+    if (terms) out.append(el('p', `Đã tìm thêm theo thuật ngữ: ${terms}`, 'note'));
+    hits.forEach((s, i) => {
+      const det = el('details'); if (i === 0) det.open = true;
+      det.append(el('summary', `[${i + 1}] ${s.law} — ${s.title}`), el('pre', s.text));
+      out.append(det);
+    });
+    if (!a) return;
+
+    try {
+      const r = await askGemini(question, hits, key, wanted);
+      a.textContent = r.text || 'AI không trả lời.';
+      const notes = [el('p', r.model === wanted ? `Trả lời bởi ${r.model}` : `Trả lời bởi ${r.model} (${wanted} đang hết lượt nên app tự chuyển)`, 'note')];
+
+      // 2. Đối chiếu câu AI trích trong ngoặc kép với văn bản luật gốc.
+      const checks = checkQuotes(r.text || '', hits.map(h => h.text));
+      const bad = checks.filter(c => !c.found);
+      if (!checks.length) notes.push(el('p', '⚠ AI không trích nguyên văn câu luật nào. Hãy đọc các Điều luật bên dưới để kiểm tra.', 'err'));
+      else if (!bad.length) notes.push(el('p', `✓ Đã đối chiếu: ${checks.length}/${checks.length} câu trích khớp nguyên văn với văn bản luật.`, 'ok'));
+      else {
+        notes.push(el('p', `⚠ Có ${bad.length}/${checks.length} câu trích KHÔNG tìm thấy nguyên văn trong văn bản luật, có thể AI chép sai hoặc tự viết ra:`, 'err'));
+        const ul = el('ul');
+        bad.forEach(c => ul.append(el('li', `“${c.quote}”`, 'err')));
+        notes.push(ul);
+      }
+      a.after(...notes);
+    } catch (err) {
+      a.textContent = navigator.onLine ? 'Không gọi được AI: ' + err.message : 'Không có mạng nên không gọi được AI.';
+      a.className = 'err';
+    }
+  } finally {
+    $('b').disabled = false;
   }
-  out.append(el('h2', hits.length ? 'Điều luật liên quan' : 'Không tìm thấy điều luật nào khớp với câu hỏi.'));
-  hits.forEach((s, i) => {
-    const det = el('details'); if (i === 0) det.open = true;
-    det.append(el('summary', `[${i + 1}] ${s.law} — ${s.title}`), el('pre', s.text));
-    out.append(det);
-  });
 };
 </script>
 </body>

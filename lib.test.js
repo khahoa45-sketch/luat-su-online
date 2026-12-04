@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splitArticles, buildIndex, search, ocrImages, askGemini } from './docs/core.js';
+import { splitArticles, buildIndex, search, ocrImages, askGemini, expandQuery, checkQuotes } from './docs/core.js';
 
 // Giả lập Gemini theo model: status[model] = mã lỗi HTTP; model không có trong status thì trả lời OK.
 function fakeModels(status) {
@@ -95,4 +95,30 @@ test('tìm đúng điều luật liên quan', () => {
   assert.equal(search(idx, 'chia di sản thừa kế mất bao lâu')[0].title, 'Điều 2. Thừa kế');
   assert.equal(search(idx, 'muốn ly hôn thì làm sao')[0].title, 'Điều 3. Ly hôn');
   assert.equal(search(idx, 'xyz').length, 0);
+});
+
+test('AI đổi câu hỏi đời thường giúp tìm trúng Điều luật', async () => {
+  globalThis.fetch = async () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ly hôn, tòa án, vợ chồng' }] } }] }));
+  const idx = buildIndex(splitArticles(sample, 'Luật mẫu'));
+  assert.equal(search(idx, 'bỏ nhau').length, 0);
+  const terms = await expandQuery('bỏ nhau', 'key');
+  assert.equal(terms, 'ly hôn, tòa án, vợ chồng');
+  assert.equal(search(idx, 'bỏ nhau\n' + terms)[0].title, 'Điều 3. Ly hôn');
+});
+
+test('AI lỗi hoặc chưa có key thì vẫn tìm bằng câu hỏi gốc', async () => {
+  globalThis.fetch = async () => new Response('lỗi', { status: 400 });
+  assert.equal(await expandQuery('hỏi', 'key'), '');
+  assert.equal(await expandQuery('hỏi', ''), '');
+});
+
+test('kiểm tra trích dẫn: phát hiện câu AI chép sai', () => {
+  const law = ['Điều 2. Thừa kế\n1. Thời hiệu yêu cầu chia di sản thừa kế là 30 năm.\n2. Người thừa kế có quyền từ chối nhận di sản.'];
+  const answer = `Theo [1]: “Thời hiệu yêu cầu chia   di sản thừa kế là 30 năm.” Ngoài ra "Người thừa kế ... từ chối nhận di sản". Nhưng “Thời hiệu yêu cầu chia di sản là 10 năm”.`;
+  assert.deepEqual(checkQuotes(answer, law), [
+    { quote: 'Thời hiệu yêu cầu chia   di sản thừa kế là 30 năm.', found: true },
+    { quote: 'Người thừa kế ... từ chối nhận di sản', found: true },
+    { quote: 'Thời hiệu yêu cầu chia di sản là 10 năm', found: false },
+  ]);
+  assert.deepEqual(checkQuotes('Không có trích dẫn, chỉ "ngắn".', law), []);
 });

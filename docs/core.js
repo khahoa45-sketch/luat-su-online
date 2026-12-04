@@ -66,8 +66,9 @@ export async function askGemini(question, hits, key, model) {
   const excerpts = hits.map((h, i) => `[${i + 1}] ${h.law} — ${h.title}\n${h.text.slice(0, 4000)}`).join('\n\n');
   const prompt = `Bạn là trợ lý pháp lý Việt Nam. CHỈ dựa vào các trích đoạn văn bản luật dưới đây để trả lời câu hỏi.
 - Trả lời ngắn gọn, đúng trọng tâm, bằng tiếng Việt.
-- Mỗi ý phải ghi nguồn dạng [số] theo trích đoạn, và trích nguyên văn câu luật quan trọng nhất trong ngoặc kép.
-- Nếu trích đoạn không đủ để trả lời, nói rõ "Không tìm thấy quy định phù hợp trong dữ liệu đã nạp". Không được bịa điều luật.
+- Mỗi ý phải ghi nguồn dạng [số] theo trích đoạn, và trích nguyên văn câu luật quan trọng nhất trong ngoặc kép “...”, chép đúng từng chữ.
+- Chỉ dùng ngoặc kép cho câu trích nguyên văn từ trích đoạn, không dùng cho việc khác.
+- Nếu trích đoạn không đủ để trả lời, nói rõ là không tìm thấy quy định phù hợp trong dữ liệu đã nạp. Không được bịa điều luật.
 
 TRÍCH ĐOẠN:
 ${excerpts}
@@ -75,6 +76,29 @@ ${excerpts}
 CÂU HỎI: ${question}`;
   const r = await callGemini([{ text: prompt }], key, model);
   return { text: r.text || null, model: r.model };
+}
+
+// Đổi câu hỏi đời thường thành thuật ngữ luật để tìm trúng Điều hơn ("bỏ vợ" → "ly hôn").
+// Lỗi thì trả về '' để app vẫn tìm bằng câu hỏi gốc.
+export async function expandQuery(question, key, model) {
+  if (!key) return '';
+  const prompt = `Câu hỏi pháp lý dưới đây có thể dùng từ ngữ đời thường. Hãy liệt kê các thuật ngữ pháp lý tiếng Việt có khả năng xuất hiện trong văn bản luật liên quan (tên chế định, từ đồng nghĩa trong luật). Chỉ trả về MỘT dòng, tối đa 15 cụm từ, cách nhau bởi dấu phẩy, không giải thích.
+
+CÂU HỎI: ${question}`;
+  try { return (await callGemini([{ text: prompt }], key, model)).text.split('\n')[0].trim(); } catch { return ''; }
+}
+
+// Kiểm tra câu AI trích trong ngoặc kép có thật sự nằm trong văn bản luật không.
+// Trả về [{ quote, found }]. Câu trích có "..." thì từng đoạn phải có trong văn bản.
+const norm = s => s.normalize('NFC').toLowerCase().replace(/\s+/g, ' ').replace(/^[\s.,;:]+|[\s.,;:]+$/g, '');
+export function checkQuotes(answer, texts) {
+  const hay = norm(texts.join('\n'));
+  const out = [];
+  for (const [, quote] of answer.matchAll(/[“"]([^”"]{15,}?)[”"]/g)) {
+    const pieces = quote.split(/\.{3}|…/).map(norm).filter(p => p.length >= 10);
+    if (pieces.length) out.push({ quote: quote.trim(), found: pieces.every(p => hay.includes(p)) });
+  }
+  return out;
 }
 
 // Model hết lượt (429), quá tải (503) hoặc đã bị Google gỡ (404) thì thử model miễn phí kế tiếp.
