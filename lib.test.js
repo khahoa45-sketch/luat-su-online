@@ -1,6 +1,42 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { splitArticles, buildIndex, search, ocrImages } from './docs/core.js';
+import { splitArticles, buildIndex, search, ocrImages, askGemini } from './docs/core.js';
+
+// Giả lập Gemini theo model: status[model] = mã lỗi HTTP; model không có trong status thì trả lời OK.
+function fakeModels(status) {
+  const tried = [];
+  globalThis.fetch = async url => {
+    const m = decodeURIComponent(url.split('/models/')[1].split(':')[0]);
+    tried.push(m);
+    if (status[m]) return new Response('lỗi', { status: status[m] });
+    return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'trả lời' }] } }] }));
+  };
+  return tried;
+}
+const hit = [{ law: 'L', title: 'Điều 1', text: 'x' }];
+
+test('model hết lượt thì tự chuyển sang model miễn phí kế tiếp', async () => {
+  const tried = fakeModels({ 'gemini-3.8-flash': 429, 'gemini-4-hydrogen': 404 });
+  assert.deepEqual(await askGemini('hỏi', hit, 'key'), { text: 'trả lời', model: 'gemini-3.6-flash' });
+  assert.deepEqual(tried, ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash']);
+});
+
+test('model tự chọn được thử trước, không thử lặp lại', async () => {
+  const tried = fakeModels({ 'gemini-3.6-flash': 429 });
+  assert.equal((await askGemini('hỏi', hit, 'key', 'gemini-3.6-flash')).model, 'gemini-3.8-flash');
+  assert.deepEqual(tried, ['gemini-3.6-flash', 'gemini-3.8-flash']);
+});
+
+test('tất cả model hết lượt thì báo lỗi dễ hiểu', async () => {
+  fakeModels({ 'gemini-3.8-flash': 429, 'gemini-4-hydrogen': 429, 'gemini-3.6-flash': 429, 'gemini-3.5-flash-lite': 503 });
+  await assert.rejects(askGemini('hỏi', hit, 'key'), /Tất cả model miễn phí đều đang hết lượt/);
+});
+
+test('key sai thì báo lỗi ngay, không đổi model', async () => {
+  const tried = fakeModels({ 'gemini-3.8-flash': 400 });
+  await assert.rejects(askGemini('hỏi', hit, 'key'), /Gemini lỗi 400/);
+  assert.deepEqual(tried, ['gemini-3.8-flash']);
+});
 
 // Giả lập Gemini: trả lời lần lượt theo danh sách, ghi lại số ảnh mỗi lần gửi.
 function fakeGemini(replies) {

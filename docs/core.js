@@ -55,7 +55,13 @@ export function search(idx, query, k = 5) {
     .slice(0, k);
 }
 
-export async function askGemini(question, hits, key, model = 'gemini-3.8-flash') {
+// Model miễn phí, xếp theo thứ tự ưu tiên. Model đang dùng hết lượt thì app tự chuyển sang model kế tiếp.
+// shortcut: danh sách viết tay theo bảng giá Google ngày 2026-12-04, cần sửa khi Google đổi model miễn phí.
+export const FREE_MODELS = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+const chain = model => [...new Set([model || FREE_MODELS[0], ...FREE_MODELS])];
+
+// Trả về { text, model } — model là model đã thực sự trả lời.
+export async function askGemini(question, hits, key, model) {
   if (!key || !hits.length) return null;
   const excerpts = hits.map((h, i) => `[${i + 1}] ${h.law} — ${h.title}\n${h.text.slice(0, 4000)}`).join('\n\n');
   const prompt = `Bạn là trợ lý pháp lý Việt Nam. CHỈ dựa vào các trích đoạn văn bản luật dưới đây để trả lời câu hỏi.
@@ -67,22 +73,29 @@ TRÍCH ĐOẠN:
 ${excerpts}
 
 CÂU HỎI: ${question}`;
-  return (await callGemini([{ text: prompt }], key, model)).text || null;
+  const r = await callGemini([{ text: prompt }], key, model);
+  return { text: r.text || null, model: r.model };
 }
 
-// retries: số lần thử lại khi Gemini báo quá giới hạn lượt (429) hoặc quá tải (503).
+// Model hết lượt (429), quá tải (503) hoặc đã bị Google gỡ (404) thì thử model miễn phí kế tiếp.
+// retries: số vòng thử lại cả danh sách (có chờ) khi mọi model đều hết lượt — dùng cho việc đọc ảnh dài.
 async function callGemini(parts, key, model, retries = 0, wait = ms => new Promise(r => setTimeout(r, ms))) {
-  for (let i = 0; ; i++) {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ contents: [{ parts }] }),
-    });
-    if ((res.status === 429 || res.status === 503) && i < retries) { await wait(15000 * (i + 1)); continue; }
-    if (!res.ok) throw new Error(`Gemini lỗi ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const c = (await res.json()).candidates?.[0];
-    return { text: c?.content?.parts?.map(p => p.text || '').join('') || '', truncated: c?.finishReason === 'MAX_TOKENS' };
+  let last = '';
+  for (let round = 0; round <= retries; round++) {
+    if (round) await wait(15000 * round);
+    for (const m of chain(model)) {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ contents: [{ parts }] }),
+      });
+      if ([404, 429, 503].includes(res.status)) { last = `${m} lỗi ${res.status}`; continue; }
+      if (!res.ok) throw new Error(`Gemini lỗi ${res.status}: ${(await res.text()).slice(0, 300)}`);
+      const c = (await res.json()).candidates?.[0];
+      return { text: c?.content?.parts?.map(p => p.text || '').join('') || '', truncated: c?.finishReason === 'MAX_TOKENS', model: m };
+    }
   }
+  throw new Error(`Tất cả model miễn phí đều đang hết lượt hoặc quá tải (${last}). Hãy thử lại sau ít phút; nếu hết lượt trong ngày thì lượt mới có lại khoảng 15h chiều giờ Việt Nam.`);
 }
 
 const OCR_PROMPT = `Đây là ảnh các trang văn bản pháp luật tiếng Việt. Hãy chép lại NGUYÊN VĂN toàn bộ chữ theo đúng thứ tự trang.
@@ -91,7 +104,7 @@ const OCR_PROMPT = `Đây là ảnh các trang văn bản pháp luật tiếng V
 - Không thêm, không bớt, không tóm tắt, không giải thích, không dùng định dạng markdown. Chỉ trả về văn bản.`;
 
 // images: [{ mimeType, data (base64) }]. Nếu Gemini chép bị cụt vì quá dài thì chép lại từng ảnh một.
-export async function ocrImages(images, key, model = 'gemini-3.8-flash') {
+export async function ocrImages(images, key, model) {
   if (!key) throw new Error('Cần nhập key Gemini (mục Cài đặt AI) để đọc file dạng ảnh');
   const r = await callGemini([{ text: OCR_PROMPT }, ...images.map(i => ({ inlineData: i }))], key, model, 3);
   if (r.truncated && images.length > 1) {
